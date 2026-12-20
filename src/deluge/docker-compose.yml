@@ -1,0 +1,195 @@
+# ============================================================
+# Deluge 2.2.0 for TOS 7 (#1013)
+# - Upstream: https://github.com/deluge-torrent/deluge
+#   (GPL-3.0 with an OpenSSL linking exception, see
+#   upstream-LICENSE.txt; GitHub API says NOASSERTION, the
+#   LICENSE text itself settles it).
+#   Image definition: https://github.com/linuxserver/docker-deluge
+#   (GPL-3.0; OCI label GPL-3.0-only).
+# - Image: linuxserver/deluge:2.2.0 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-20: amd64
+#   79,829,126 B
+#   sha256:ba6192163c1f104f77bf21865ee714094db62a102e972045319f88a49953c023,
+#   arm64 78,936,481 B
+#   sha256:15419614da6c016a0e21c4a757d0f1fd6896979117019ab20670e40146ff91d1;
+#   manifest index sha256:9ec59d3d46e51240159e147aa7c54769573c5f7e30163b0f6a6818c9992c4f8c.
+#   The version tag 2.2.0 is pinned; latest is prohibited.
+#   The pool file named 2.1.1 (chart 1.2.6 / app 2.1.1), but
+#   2.2.0 was released 2026-12-15 on both arches, so 2.2.0 is
+#   used here. 2.1.1 (2025-04-21) is superseded.
+# - License: GPL-3.0-only per the image OCI label; upstream
+#   Deluge adds an OpenSSL linking exception to GPLv3.
+# - Single container, one published port: WebUI on 8112 inside,
+#   19628 on the NAS. The daemon RPC port 58846 is container-
+#   internal only (deluge-web talks to deluged on localhost).
+#   The inbound peer port is NOT published (see below).
+# - Data: /config holds core.conf, web.conf, auth, *.state,
+#   torrents/ and plugins/; /downloads holds the downloaded
+#   files. Both live under the app data folder.
+# - Non-root: the stock entrypoint is s6-overlay /init. The
+#   image officially supports a non-root user (README "Non-Root
+#   Operation"; LSIO_NON_ROOT_USER skips s6-setuidgid abc and
+#   the lsiown chown), but s6 needs /run writable by the
+#   container user and the LSIO docs solve that with a tmpfs
+#   /run mount, which TOS compose support for is unproven
+#   (no tmpfs: precedent in src/). This package therefore
+#   uses an inline entrypoint that bypasses /init entirely and
+#   runs deluged + deluge-web directly (same bridge pattern as
+#   DBackup #950 and Gibsons #1009, boot-checked): CONFIG_DIR
+#   probe (D18 live-dir fallback) -> mkdir -> copy
+#   /defaults/core.conf if missing -> first-start random WebUI
+#   password -> start deluged in the background, wait for
+#   58846, exec deluge-web in the foreground. The app itself
+#   then runs as uid 1000. No capabilities are added, no
+#   privileged, no host network. The boot check tries the
+#   stock /init + LSIO_NON_ROOT_USER first (Phase A); if it
+#   works without tmpfs, the package may switch to Option A.
+# - Secrets (F10): no literal secret is baked into this file.
+#   The WebUI password is generated once per instance into
+#   /config/deluge-web-password.txt (mode 600); the well-known
+#   default admin/deluge (upstream server.py CONFIG_DEFAULTS
+#   pwd_salt/pwd_sha1, verified sha1(salt+"deluge")) never
+#   remains. The daemon's localclient password in /config/auth
+#   is generated randomly by deluged on first start and is
+#   internal only (58846 is not published).
+# - Ports (F8): only 8112 is published. 58846 is needed only
+#   for remote thin clients, not for the WebUI. The Dockerfile
+#   EXPOSEs 58946, but the real listen ports are core.conf's
+#   [6881, 6891] with random_port: true (a random listen port
+#   each start), so 58946 is vestigial. Publishing no inbound
+#   peer port means downloads use outbound connections only;
+#   seeding efficiency is lower, but downloading, the WebUI
+#   and torrent management all work. Disclosed in all 26 langs.
+# - External connections (C8, core function, not telemetry):
+#   BitTorrent connects to trackers, DHT nodes and peers as
+#   its core function; the version check GETs
+#   https://ftp.osuosl.org/pub/deluge/version-2.0 and reads
+#   only a version string (new_release_check, default true);
+#   send_info is false, so no telemetry. The weekly GeoIP
+#   update cron (geoip.linuxserver.io) is NOT installed: the
+#   stock init installs it only in root mode, and this bridge
+#   does not install it (the image ships a GeoIP.dat).
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback even if a
+#   TOS /tmp volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: linuxserver/deluge:2.2.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - DELUGE_LOGLEVEL=error
+      - LSIO_NON_ROOT_USER=1
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/downloads:/downloads
+    ports:
+      - "19628:8112"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1013.md section 4, Option B).
+    # Runs as uid 1000. Replaces the stock s6 /init, which
+    # needs /run writable by the container user (LSIO docs
+    # solve that with a tmpfs /run mount; TOS support for
+    # tmpfs: is unproven, so the bypass avoids the question).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Deluge 2.2.0 inline entrypoint.
+        # Mirrors the stock order (init-deluge-config, then
+        # svc-deluged, then svc-deluge-web) minus the root-only
+        # steps (lsiown chown, s6-setuidgid abc, cron install).
+        set -eu
+        export HOME=/tmp
+        export TMPDIR=/tmp
+        export TZ=UTC DELUGE_LOGLEVEL=error
+        # CONFIG_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /config is not writable. On a normal
+        # install /config is used.
+        if touch /config/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe
+          CONFIG_DIR=/config
+        else
+          CONFIG_DIR=/tmp/deluge-live
+          mkdir -p "$$CONFIG_DIR"
+          # Take in readable existing settings first, so an
+          # upgrade keeps its torrents and passwords. cp -a
+          # copies the source dir mode too, so re-add write
+          # permission right after (HabitTrove trap: a 555
+          # source would make the live dir read-only).
+          for f in /config/*.conf /config/auth /config/*.state /config/deluge-web-password.txt; do
+            if [ -r "$$f" ] && [ ! -e "$$CONFIG_DIR/$$(basename "$$f")" ]; then
+              cp -a "$$f" "$$CONFIG_DIR/"
+            fi
+          done
+          if [ -d /config/torrents ]; then
+            mkdir -p "$$CONFIG_DIR/torrents"
+            for f in /config/torrents/*.torrent; do
+              if [ -r "$$f" ] && [ ! -e "$$CONFIG_DIR/torrents/$$(basename "$$f")" ]; then
+                cp -a "$$f" "$$CONFIG_DIR/torrents/"
+              fi
+            done
+          fi
+          chmod -R u+w "$$CONFIG_DIR"
+        fi
+        export CONFIG_DIR
+        export PYTHON_EGG_CACHE="$$CONFIG_DIR/plugins/.python-eggs"
+        mkdir -p "$$CONFIG_DIR/torrents" "$$CONFIG_DIR/plugins"
+        # Stock init-deluge-config copies the default core.conf
+        # when none exists; do the same.
+        if [ ! -f "$$CONFIG_DIR/core.conf" ]; then
+          cp /defaults/core.conf "$$CONFIG_DIR/core.conf"
+        fi
+        # First-start WebUI password: the upstream default is
+        # the well-known admin/deluge (server.py
+        # CONFIG_DEFAULTS pwd_salt/pwd_sha1). Replace it with
+        # a random password on first start and store it in a
+        # 600 file the user can read; never leave the default.
+        # Only when web.conf does not exist yet (upgrades keep
+        # their password). Deluge fills missing web.conf keys
+        # from its defaults on load, so a partial file is fine.
+        if [ ! -f "$$CONFIG_DIR/web.conf" ]; then
+          python3 -c "import hashlib, json, secrets; salt = secrets.token_hex(16); pw = secrets.token_hex(12); s = hashlib.sha1(); s.update(salt.encode()); s.update(pw.encode()); body = {'pwd_salt': salt, 'pwd_sha1': s.hexdigest(), 'port': 8112, 'interface': '0.0.0.0'}; open('$$CONFIG_DIR/web.conf', 'w').write('{\"file\": 1, \"format\": 1}' + json.dumps(body)); open('$$CONFIG_DIR/deluge-web-password.txt', 'w').write(pw + chr(10))"
+          chmod 600 "$$CONFIG_DIR/web.conf" "$$CONFIG_DIR/deluge-web-password.txt"
+        fi
+        # Start the daemon in the background, wait until its
+        # RPC port answers, then exec the WebUI in the
+        # foreground (same binaries and flags as the stock
+        # s6 service definitions).
+        /lsiopy/bin/deluged -c "$$CONFIG_DIR" -d --loglevel="$${DELUGE_LOGLEVEL:-info}" &
+        DELUGED_PID=$$!
+        i=0
+        while [ "$$i" -lt 60 ]; do
+          if python3 -c "import socket; socket.create_connection(('127.0.0.1', 58846), timeout=2).close()" 2>/dev/null; then
+            break
+          fi
+          sleep 1
+          i=$$((i + 1))
+        done
+        if ! python3 -c "import socket; socket.create_connection(('127.0.0.1', 58846), timeout=2).close()" 2>/dev/null; then
+          echo "deluged did not answer on 58846 within 60s" >&2
+          kill "$$DELUGED_PID" 2>/dev/null || true
+          exit 1
+        fi
+        exec /lsiopy/bin/deluge-web -d -c "$$CONFIG_DIR" --loglevel=warning
+    # Healthcheck: the image ships no HEALTHCHECK, so probe
+    # the WebUI root (login page, 200 even logged out).
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8112/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19628
+    protocol: http
